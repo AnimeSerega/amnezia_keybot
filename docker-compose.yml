@@ -1,0 +1,10 @@
+services:
+  bot:
+    build: bot
+    container_name: amnezia_keybot
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/bin/docker:ro
