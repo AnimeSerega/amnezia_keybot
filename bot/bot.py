@@ -66,7 +66,9 @@ def allowed(user_id: int | None) -> bool:
     return user_id is not None and user_id in ADMIN_IDS
 
 
-def client_label(message_from) -> str:
+def owner_parts(message_from) -> tuple[str, str]:
+    """Return (human label with telegram id, bare telegram id)."""
+    owner_id = str(message_from.id)
     parts = []
     if message_from.username:
         parts.append(f"@{message_from.username}")
@@ -75,8 +77,8 @@ def client_label(message_from) -> str:
     ).strip()
     if name:
         parts.append(name)
-    parts.append(str(message_from.id))
-    return " · ".join(parts)
+    parts.append(owner_id)
+    return " · ".join(parts), owner_id
 
 
 def mode_from_text(text: str | None) -> str | None:
@@ -100,7 +102,8 @@ def mode_from_text(text: str | None) -> str | None:
 async def send_issued(message: Message, mode: str, user) -> None:
     status = await message.answer("Создаю новый ключ AmneziaWG…")
     try:
-        issued = await manager.issue(client_label(user))
+        label, owner_id = owner_parts(user)
+        issued = await manager.issue(label, owner_id)
     except Exception:
         logger.exception("Failed to issue key")
         await status.edit_text("Не удалось создать ключ. Смотри логи бота.")
@@ -109,7 +112,8 @@ async def send_issued(message: Message, mode: str, user) -> None:
     caption = (
         f"Готово: <b>{issued.name}</b>\n"
         f"IP: <code>{issued.address}</code>\n"
-        f"Peer: <code>{issued.public_key[:20]}…</code>"
+        f"Peer: <code>{issued.public_key[:20]}…</code>\n"
+        f"Файл: <code>{issued.conf_filename}</code>"
     )
 
     if mode in {"vpn", "both"}:
@@ -125,10 +129,11 @@ async def send_issued(message: Message, mode: str, user) -> None:
                 f"{caption}\n\nКлюч слишком длинный для сообщения — отправляю файлом.",
                 parse_mode="HTML",
             )
+        vpn_name = issued.conf_filename.replace(".conf", ".vpn")
         await message.answer_document(
             BufferedInputFile(
                 issued.vpn_uri.encode("utf-8"),
-                filename="amnezia_config.vpn",
+                filename=vpn_name,
             ),
             caption="Импортируй в AmneziaVPN",
         )

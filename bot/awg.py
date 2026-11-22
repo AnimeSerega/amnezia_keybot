@@ -107,13 +107,28 @@ class AwgManager:
         )
         return conf.rstrip() + "\n" + peer
 
-    def _update_clients_table(self, table_raw: str, public_key: str, name: str, address: str) -> str:
+    def _load_clients(self, table_raw: str) -> list:
         try:
             table = json.loads(table_raw) if table_raw.strip() else []
         except json.JSONDecodeError:
             table = []
-        if not isinstance(table, list):
-            table = []
+        return table if isinstance(table, list) else []
+
+    def _next_slot_for_owner(self, table: list, owner_id: str) -> int:
+        """Count how many keys this Telegram user already has, return next #."""
+        seen = 0
+        for entry in table:
+            name = str((entry or {}).get("userData", {}).get("clientName", ""))
+            if re.search(rf"(?:^| · ){re.escape(owner_id)}(?:$| · )", name):
+                seen += 1
+        return seen + 1
+
+    def _unique_client_name(self, owner_label: str, owner_id: str, slot: int, address: str) -> str:
+        ip = address.split("/")[0]
+        # Keep the human label + telegram id, and make every extra key distinct.
+        return f"{owner_label} · #{slot} · {ip}"
+
+    def _update_clients_table(self, table: list, public_key: str, name: str, address: str) -> str:
         now = datetime.now(timezone.utc).astimezone().strftime("%a %b %d %H:%M:%S %Y")
         table.append(
             {
@@ -127,22 +142,26 @@ class AwgManager:
         )
         return json.dumps(table, ensure_ascii=False, indent=4)
 
-    async def issue(self, client_name: str) -> IssuedKey:
+    async def issue(self, owner_label: str, owner_id: str) -> IssuedKey:
         async with self._lock:
             conf = await self._read(CONF_PATH)
             server_pub = await self._read(SERVER_PUB_PATH)
-            psk = await self._read(PSK_PATH)
             clients_raw = await self._read(CLIENTS_PATH)
             params = self._parse_server_params(conf)
+            table = self._load_clients(clients_raw)
 
             private_key = (await self._exec("awg", "genkey")).strip()
             public_key = (
                 await self._exec("awg", "pubkey", input_text=private_key + "\n")
             ).strip()
+            # Fresh PSK per peer so keys stay independent even for the same person.
+            psk = (await self._exec("awg", "genpsk")).strip()
             address = self._next_ip(self._used_ips(conf))
+            slot = self._next_slot_for_owner(table, owner_id)
+            client_name = self._unique_client_name(owner_label, owner_id, slot, address)
 
             new_conf = self._append_peer(conf, public_key, psk, address)
-            new_clients = self._update_clients_table(clients_raw, public_key, client_name, address)
+            new_clients = self._update_clients_table(table, public_key, client_name, address)
 
             await self._write(CONF_PATH, new_conf + "\n")
             await self._write(CLIENTS_PATH, new_clients + "\n")
@@ -151,7 +170,7 @@ class AwgManager:
                 tmp.write(psk + "\n")
                 tmp_path = tmp.name
             try:
-                remote_psk = f"/tmp/psk_{public_key[:8]}.key"
+                remote_psk = f"/tmp/psk_{public_key[:8].replace('/', '_')}.key"
                 await self._docker("cp", tmp_path, f"{self.container}:{remote_psk}")
                 await self._exec(
                     "awg",
@@ -202,12 +221,13 @@ class AwgManager:
                 description=f"{self.server_name} · {client_name}",
             )
             conf_text = build_conf(cfg)
-            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", client_name).strip("_") or "client"
+            ip_tag = address.split("/")[0].replace(".", "-")
+            safe_owner = re.sub(r"[^A-Za-z0-9._-]+", "_", owner_label).strip("_") or "client"
             return IssuedKey(
                 name=client_name,
                 address=address,
                 public_key=public_key,
                 conf_text=conf_text,
                 vpn_uri=encode_vpn_uri(cfg),
-                conf_filename=f"amnezia_{safe_name}.conf",
+                conf_filename=f"amnezia_{safe_owner}_{slot}_{ip_tag}.conf",
             )
