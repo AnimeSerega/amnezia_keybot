@@ -10,3 +10,4 @@ services:
       - /usr/bin/docker:/usr/bin/docker:ro
       - ./bot_data:/data
       - ./ssh:/ssh:ro
+      - /proc/net/fib_trie:/host/proc/net/fib_trie:ro

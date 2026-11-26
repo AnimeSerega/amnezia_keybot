@@ -12,6 +12,8 @@ RUN apt-get update \
     && chmod +x /usr/local/bin/docker \
     && rm -rf /var/lib/apt/lists/*
 
+RUN mkdir -p /host/proc/net /ssh /data
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

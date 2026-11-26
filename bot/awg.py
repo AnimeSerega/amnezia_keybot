@@ -1,49 +1,333 @@
-"""Create AmneziaWG peers inside the running amnezia-awg2 container."""
+"""Create AmneziaWG peers on the local host or over SSH."""
 
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import logging
 import os
 import re
 import shlex
+import socket
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from servers import ServerConfig, ServersDB
 from vpnuri import ClientConfig, build_conf, encode_vpn_uri
-from servers import ServerConfig
+
+log = logging.getLogger("amnezia_keybot.awg")
 
 AWG_DIR = "/opt/amnezia/awg"
 CONF_PATH = f"{AWG_DIR}/awg0.conf"
 CLIENTS_PATH = f"{AWG_DIR}/clientsTable"
 SERVER_PUB_PATH = f"{AWG_DIR}/wireguard_server_public_key.key"
-PSK_PATH = f"{AWG_DIR}/wireguard_psk.key"
-PREFERRED_CONTAINERS = ("amnezia-awg2", "amnezia-awg", "amnezia-wireguard")
-_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_ISSUE_LOCKS: dict[str, asyncio.Lock] = {}
+
+SSH_IDENTITY_FILE = os.getenv("SSH_IDENTITY_FILE", "/ssh/id_ed25519")
+SSH_KNOWN_HOSTS = os.getenv("SSH_KNOWN_HOSTS", "/data/known_hosts")
+SSH_CONNECT_TIMEOUT = 15
+DOCKER_BIN = os.getenv("DOCKER_BIN", "docker")
+
+_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,31}$")
+_DNS_RE = re.compile(
+    r"^(?=.{1,253}$)"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+    r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$"
+)
+_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$")
+_WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{42,44}={0,2}$")
+_PREFERRED_CONTAINERS = ("amnezia-awg2", "amnezia-awg")
+
+_LOCKS: dict[str, asyncio.Lock] = {}
+_LOCAL_HOSTS_CACHE: set[str] | None = None
 
 
-def pick_awg_container(names: list[str], preferred: str = "") -> str:
-    """Choose the real AmneziaWG container. A country label is not a container name."""
-    cleaned = [name.strip() for name in names if name.strip()]
-    if preferred and preferred in cleaned:
-        return preferred
-    for name in PREFERRED_CONTAINERS:
-        if name in cleaned:
-            return name
-    awg = [name for name in cleaned if "awg" in name.lower()]
-    if len(awg) == 1:
-        return awg[0]
-    shown = ", ".join(cleaned) if cleaned else "ничего не запущено"
-    raise RuntimeError(f"Не нашёл контейнер AmneziaWG. Сейчас запущено: {shown}")
+class SshAuthError(RuntimeError):
+    """SSH accepted the TCP connection and rejected the bot key."""
+
+    def __init__(self, user: str, host: str, port: int, detail: str, public_key: str) -> None:
+        self.user = user
+        self.host = host
+        self.port = port
+        self.detail = detail.strip()
+        self.public_key = public_key.strip()
+        super().__init__(self.plain())
+
+    def plain(self) -> str:
+        key = self.public_key or "(файл /ssh/id_ed25519.pub не найден в контейнере бота)"
+        where = "/root/.ssh/authorized_keys" if self.user == "root" else (
+            f"/root/.ssh/authorized_keys (для пользователя {self.user} — его ~/.ssh/authorized_keys)"
+        )
+        return (
+            "Не удалось создать ключ.\n\n"
+            f"SSH не пускает на {self.user}@{self.host}:{self.port}.\n"
+            f"{self.detail}\n\n"
+            "Добавьте публичный ключ бота одной строкой в "
+            f"{where} на этом сервере:\n\n"
+            f"{key}\n\n"
+            "После этого запросите ключ ещё раз."
+        )
+
+    def as_html(self) -> str:
+        key = html.escape(self.public_key or "(файл /ssh/id_ed25519.pub не найден в контейнере бота)")
+        user = html.escape(self.user)
+        host = html.escape(self.host)
+        detail = html.escape(self.detail)
+        if self.user == "root":
+            path = "<code>/root/.ssh/authorized_keys</code>"
+        else:
+            path = (
+                "<code>/root/.ssh/authorized_keys</code> "
+                f"(для пользователя <code>{user}</code> — его <code>~/.ssh/authorized_keys</code>)"
+            )
+        return (
+            "Не удалось создать ключ.\n\n"
+            f"SSH не пускает на <code>{user}@{host}:{self.port}</code>.\n"
+            f"<code>{detail}</code>\n\n"
+            "Добавьте публичный ключ бота одной строкой в "
+            f"{path} на этом сервере:\n\n"
+            f"<code>{key}</code>\n\n"
+            "После этого запросите ключ ещё раз."
+        )
 
 
-def _issue_lock(key: str) -> asyncio.Lock:
-    lock = _ISSUE_LOCKS.get(key)
+def configured_endpoint() -> str:
+    # change_ip.sh rewrites this default. Keep the call exactly once in this file.
+    return os.getenv("SERVER_ENDPOINT", "83.98.165.13:33432")
+
+
+def valid_ipv4(value: str) -> bool:
+    parts = value.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit() or (len(part) > 1 and part.startswith("0")):
+            return False
+        if int(part) > 255:
+            return False
+    return True
+
+
+def valid_host(value: str) -> bool:
+    if not value or value.startswith("-") or ".." in value or any(ch.isspace() for ch in value):
+        return False
+    return valid_ipv4(value) or bool(_DNS_RE.fullmatch(value))
+
+
+def valid_container(value: str) -> bool:
+    return bool(value) and bool(_CONTAINER_RE.fullmatch(value))
+
+
+def valid_user(value: str) -> bool:
+    return bool(_USER_RE.fullmatch(value))
+
+
+def valid_remote_path(value: str) -> bool:
+    return bool(_PATH_RE.fullmatch(value))
+
+
+def parse_endpoint(endpoint: str) -> tuple[str, int]:
+    raw = (endpoint or "").strip()
+    if raw.startswith("["):
+        raise ValueError("IPv6 endpoint пока не поддерживается. Укажите IPv4 или домен в виде host:port.")
+    if raw.count(":") != 1:
+        raise ValueError("Адрес должен быть в виде host:port, например 132.243.66.37:33432.")
+    host, port_s = raw.split(":", 1)
+    host = host.strip()
+    if not port_s.isdigit():
+        raise ValueError("Порт должен быть числом от 1 до 65535.")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError("Порт должен быть числом от 1 до 65535.")
+    if not valid_host(host):
+        raise ValueError("Некорректный host. Допустимы IPv4 или домен без пробелов и спецсимволов.")
+    return host, port
+
+
+def local_ips_from_fib(text: str) -> set[str]:
+    """IPv4 addresses marked /32 host LOCAL in /proc/net/fib_trie."""
+    found: set[str] = set()
+    prev_ip = ""
+    in_local = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "Local:":
+            in_local = True
+            prev_ip = ""
+            continue
+        if in_local and raw and not raw[0].isspace():
+            break
+        if not in_local:
+            continue
+        if line.startswith("|--"):
+            prev_ip = line.split()[-1]
+            continue
+        if prev_ip and line.startswith("/32 host LOCAL") and valid_ipv4(prev_ip):
+            found.add(prev_ip)
+            prev_ip = ""
+            continue
+        if line.startswith("/"):
+            prev_ip = ""
+    return found
+
+
+def _mounted_fib_text() -> str:
+    fib_path = os.getenv("HOST_FIB_PATH", "/host/proc/net/fib_trie")
+    try:
+        return Path(fib_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _own_image_name() -> str:
+    explicit = os.getenv("HOST_NET_IMAGE", "").strip()
+    if explicit:
+        return explicit
+    try:
+        cid = socket.gethostname()
+    except OSError:
+        return ""
+    if not cid:
+        return ""
+    try:
+        proc = subprocess.run(
+            [DOCKER_BIN, "inspect", "-f", "{{.Config.Image}}", cid],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _fib_from_host_network(image: str) -> str:
+    """A bind of /proc inside the bot shows the container network, not the host."""
+    if not image:
+        return ""
+    try:
+        proc = subprocess.run(
+            [
+                DOCKER_BIN,
+                "run",
+                "--rm",
+                "--network",
+                "host",
+                "--entrypoint",
+                "cat",
+                image,
+                "/proc/net/fib_trie",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=40,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.warning("host route lookup failed: %s", exc)
+        return ""
+    if proc.returncode != 0:
+        log.warning("host route lookup failed: %s", proc.stderr.strip()[:300])
+        return ""
+    return proc.stdout
+
+
+def _host_fib_text() -> str:
+    mounted = _mounted_fib_text()
+    try:
+        endpoint_host, _port = parse_endpoint(configured_endpoint())
+    except ValueError:
+        endpoint_host = ""
+    if endpoint_host and endpoint_host in mounted:
+        return mounted
+    discovered = _fib_from_host_network(_own_image_name())
+    if endpoint_host and endpoint_host in discovered:
+        return discovered
+    if len(discovered) > len(mounted):
+        return discovered
+    return mounted
+
+
+def _compute_local_hosts() -> set[str]:
+    """Hosts that belong to this machine and must use the local docker socket."""
+    hosts = {"localhost", "127.0.0.1", "::1"}
+    try:
+        host, _port = parse_endpoint(configured_endpoint())
+        hosts.add(host.lower())
+    except ValueError:
+        pass
+    hosts.update(ip.lower() for ip in local_ips_from_fib(_host_fib_text()))
+    return hosts
+
+
+def local_host_set() -> set[str]:
+    global _LOCAL_HOSTS_CACHE
+    if _LOCAL_HOSTS_CACHE is None:
+        _LOCAL_HOSTS_CACHE = _compute_local_hosts()
+    return set(_LOCAL_HOSTS_CACHE)
+
+
+def endpoint_is_local(host: str) -> bool:
+    return host.strip().lower() in local_host_set()
+
+
+def pick_awg_container(configured: str, names: list[str]) -> str:
+    """Choose a running AmneziaWG container without inventing a name."""
+    valid: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        cleaned = name.strip()
+        if not valid_container(cleaned) or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        valid.append(cleaned)
+    if configured and configured in seen:
+        return configured
+    for preferred in _PREFERRED_CONTAINERS:
+        if preferred in seen:
+            return preferred
+    awg_names = [name for name in valid if "awg" in name.lower()]
+    if len(awg_names) == 1:
+        return awg_names[0]
+    shown = ", ".join(valid) if valid else "нет запущенных контейнеров"
+    raise RuntimeError(f"Не найден контейнер AmneziaWG. Сейчас запущены: {shown}")
+
+
+def read_bot_public_key() -> str:
+    path = Path(f"{SSH_IDENTITY_FILE}.pub")
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("ssh-"):
+                return line
+    except OSError:
+        return ""
+    return ""
+
+
+def _auth_failure(text: str) -> bool:
+    lowered = text.lower()
+    markers = (
+        "permission denied (publickey",
+        "permission denied, please try again",
+        "too many authentication failures",
+        "no more authentication methods",
+        "authentication failed",
+    )
+    return any(marker in lowered for marker in markers)
+
+
+def _lock_for(key: str) -> asyncio.Lock:
+    lock = _LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        _ISSUE_LOCKS[key] = lock
+        _LOCKS[key] = lock
     return lock
 
 
@@ -58,13 +342,17 @@ class IssuedKey:
 
 
 class AwgManager:
-    def __init__(self, server_config: ServerConfig | None = None) -> None:
+    def __init__(
+        self,
+        server_config: ServerConfig | None = None,
+        db: ServersDB | None = None,
+    ) -> None:
         """Initialize with optional server config. If not provided, uses env vars."""
+        self.db = db
         if server_config:
-            self.container = server_config.container
-            host, port_s = server_config.endpoint.rsplit(":", 1)
-            self.endpoint_host = host
-            self.endpoint_port = int(port_s)
+            self.server_id = server_config.id
+            self.container = server_config.container or ""
+            self.endpoint_host, self.endpoint_port = parse_endpoint(server_config.endpoint)
             self.dns1 = server_config.dns1
             self.dns2 = server_config.dns2
             self.mtu = server_config.mtu
@@ -74,12 +362,9 @@ class AwgManager:
             self.ssh_user = (server_config.ssh_user or "root").strip() or "root"
             self.ssh_port = int(server_config.ssh_port or 22)
         else:
-            # Fallback to env vars for backward compatibility
+            self.server_id = None
             self.container = os.getenv("AWG_CONTAINER", "amnezia-awg2")
-            endpoint = os.getenv("SERVER_ENDPOINT", "83.98.165.13:33432")
-            host, port_s = endpoint.rsplit(":", 1)
-            self.endpoint_host = host
-            self.endpoint_port = int(port_s)
+            self.endpoint_host, self.endpoint_port = parse_endpoint(configured_endpoint())
             self.dns1 = os.getenv("DNS1", "1.1.1.1")
             self.dns2 = os.getenv("DNS2", "1.0.0.1")
             self.mtu = os.getenv("MTU", "1280")
@@ -88,99 +373,145 @@ class AwgManager:
             self.ssh_host = ""
             self.ssh_user = "root"
             self.ssh_port = 22
-        self.ssh_key = os.getenv("SSH_IDENTITY", "/ssh/id_ed25519")
-        self.known_hosts = os.getenv("SSH_KNOWN_HOSTS", "/data/known_hosts")
 
-    @property
-    def remote(self) -> bool:
-        return bool(self.ssh_host)
+    def uses_ssh(self) -> bool:
+        # Empty ssh_host and an endpoint of this machine stay on the local socket.
+        if not self.ssh_host:
+            return False
+        if endpoint_is_local(self.endpoint_host):
+            return False
+        return True
 
-    def _public_key_line(self) -> str:
-        try:
-            return Path(self.ssh_key + ".pub").read_text().strip()
-        except OSError:
-            return f"(публичный ключ не найден рядом с {self.ssh_key})"
+    def _lock_key(self) -> str:
+        host = self.ssh_host.lower() if self.uses_ssh() else "local"
+        return f"{host}|{self.endpoint_host.lower()}:{self.endpoint_port}"
 
-    def _explain(self, text: str, code: int) -> str:
-        text = text.strip()
-        if self.remote and ("Permission denied" in text or "publickey" in text):
-            return (
-                f"Нет SSH-доступа к {self.ssh_user}@{self.ssh_host}:{self.ssh_port}.\n"
-                "На этом сервере добавь ключ бота в /root/.ssh/authorized_keys:\n"
-                f"{self._public_key_line()}"
-            )
-        if any(
-            part in text
-            for part in (
-                "Connection refused",
-                "timed out",
-                "No route",
-                "Could not resolve",
-                "Network is unreachable",
-            )
-        ):
-            target = f"{self.ssh_host}:{self.ssh_port}" if self.remote else "локальный Docker"
-            return f"Сервер {target} недоступен: {text}"
-        if "No such container" in text:
-            return text
-        return f"Команда не выполнилась ({code}): {text}"
+    def _lock(self) -> asyncio.Lock:
+        return _lock_for(self._lock_key())
 
-    async def _run(self, argv: list[str], input_text: str | None = None) -> tuple[int, str, str]:
+    def _validate_remote(self) -> None:
+        if not valid_user(self.ssh_user):
+            raise RuntimeError(f"Некорректный SSH-пользователь: {self.ssh_user!r}")
+        if not valid_host(self.ssh_host):
+            raise RuntimeError(f"Некорректный SSH-хост: {self.ssh_host!r}")
+        if not 1 <= int(self.ssh_port) <= 65535:
+            raise RuntimeError(f"Некорректный SSH-порт: {self.ssh_port!r}")
+
+    def _ssh_argv(self, docker_args: list[str]) -> list[str]:
+        self._validate_remote()
+        remote = shlex.join([DOCKER_BIN, *docker_args])
+        return [
+            "ssh",
+            "-F",
+            "/dev/null",
+            "-i",
+            SSH_IDENTITY_FILE,
+            "-p",
+            str(int(self.ssh_port)),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={SSH_KNOWN_HOSTS}",
+            "-o",
+            "RequestTTY=no",
+            f"{self.ssh_user}@{self.ssh_host}",
+            remote,
+        ]
+
+    async def _run(self, argv: list[str], input_text: str | None, timeout: float = 45) -> str:
         proc = await asyncio.create_subprocess_exec(
             *argv,
-            stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdin_bytes = input_text.encode() if input_text is not None else None
-        stdout, stderr = await proc.communicate(stdin_bytes)
-        return proc.returncode or 0, stdout.decode(), stderr.decode()
+        payload = None if input_text is None else input_text.encode()
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            where = f"ssh {self.ssh_user}@{self.ssh_host}" if self.uses_ssh() else "local docker"
+            raise RuntimeError(f"{where}: команда превысила таймаут {int(timeout)} с")
+        if proc.returncode != 0:
+            err = "\n".join(
+                part
+                for part in (
+                    stderr.decode(errors="replace").strip(),
+                    stdout.decode(errors="replace").strip(),
+                )
+                if part
+            )
+            if self.uses_ssh() and _auth_failure(err):
+                raise SshAuthError(
+                    self.ssh_user,
+                    self.ssh_host,
+                    int(self.ssh_port),
+                    err,
+                    read_bot_public_key(),
+                )
+            where = f"ssh {self.ssh_user}@{self.ssh_host}" if self.uses_ssh() else "local docker"
+            shown = " ".join(argv[1:8]) if argv and argv[0] == "ssh" else " ".join(argv[:8])
+            detail = err[:800]
+            raise RuntimeError(f"{where}: {shown} failed ({proc.returncode}): {detail}")
+        return stdout.decode(errors="replace")
 
     async def _docker(self, *args: str, input_text: str | None = None) -> str:
-        if self.remote:
-            if not _HOST_RE.fullmatch(self.ssh_host) or not _HOST_RE.fullmatch(self.ssh_user):
-                raise RuntimeError("Некорректный SSH-адрес сервера.")
-            if not 1 <= self.ssh_port <= 65535:
-                raise RuntimeError("Некорректный SSH-порт.")
-            if not os.path.isfile(self.ssh_key):
-                raise RuntimeError(
-                    f"Нет SSH-ключа бота ({self.ssh_key}). "
-                    "Ключ должен лежать на хосте и монтироваться в контейнер."
-                )
-            argv = [
-                "ssh",
-                "-i", self.ssh_key,
-                "-o", "BatchMode=yes",
-                "-o", "IdentitiesOnly=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "ConnectTimeout=12",
-                "-o", f"UserKnownHostsFile={self.known_hosts}",
-                "-p", str(self.ssh_port),
-                f"{self.ssh_user}@{self.ssh_host}",
-                "docker " + shlex.join(args),
-            ]
+        if any("\x00" in arg or not isinstance(arg, str) for arg in args):
+            raise RuntimeError("Некорректные аргументы docker")
+        if self.uses_ssh():
+            argv = self._ssh_argv(list(args))
         else:
-            argv = ["docker", *args]
-        code, stdout, stderr = await self._run(argv, input_text)
-        if code != 0:
-            raise RuntimeError(self._explain(stderr or stdout, code))
-        return stdout
-
-    async def resolve_container(self) -> str:
-        """Find the running AmneziaWG container on this server and remember its name."""
-        listing = await self._docker("ps", "--format", "{{.Names}}")
-        names = [line.strip() for line in listing.splitlines() if line.strip()]
-        self.container = pick_awg_container(names, self.container)
-        return self.container
+            argv = [DOCKER_BIN, *args]
+        return await self._run(argv, input_text)
 
     async def _exec(self, *cmd: str, input_text: str | None = None) -> str:
+        if not valid_container(self.container):
+            raise RuntimeError(
+                f"Некорректное имя контейнера {self.container!r}. Команда не выполнена."
+            )
+        for part in cmd:
+            if not isinstance(part, str) or "\x00" in part or "\n" in part:
+                raise RuntimeError("Некорректный аргумент команды в контейнере")
         return await self._docker("exec", "-i", self.container, *cmd, input_text=input_text)
 
     async def _read(self, path: str) -> str:
+        if not valid_remote_path(path):
+            raise RuntimeError(f"Некорректный путь: {path!r}")
         return (await self._exec("cat", path)).strip()
 
     async def _write(self, path: str, content: str) -> None:
+        if not valid_remote_path(path):
+            raise RuntimeError(f"Некорректный путь: {path!r}")
         await self._exec("tee", path, input_text=content)
+
+    async def _resolve_container_unlocked(self) -> str:
+        raw = await self._docker("ps", "--format", "{{.Names}}")
+        chosen = pick_awg_container(self.container, raw.splitlines())
+        if chosen != self.container:
+            log.info(
+                "server %s endpoint %s container %s -> %s",
+                self.server_id,
+                self.endpoint_host,
+                self.container or "-",
+                chosen,
+            )
+            self.container = chosen
+            if self.db is not None and self.server_id:
+                self.db.update_server(self.server_id, container=chosen)
+        else:
+            self.container = chosen
+        return chosen
+
+    async def resolve_container(self) -> str:
+        async with self._lock():
+            return await self._resolve_container_unlocked()
 
     def _parse_server_params(self, conf: str) -> dict[str, str]:
         params: dict[str, str] = {}
@@ -237,7 +568,6 @@ class AwgManager:
 
     def _unique_client_name(self, owner_label: str, owner_id: str, slot: int, address: str) -> str:
         ip = address.split("/")[0]
-        # Keep the human label + telegram id, and make every extra key distinct.
         return f"{owner_label} · #{slot} · {ip}"
 
     def _update_clients_table(self, table: list, public_key: str, name: str, address: str) -> str:
@@ -254,23 +584,38 @@ class AwgManager:
         )
         return json.dumps(table, ensure_ascii=False, indent=4)
 
+    def _require_wg_key(self, value: str, label: str) -> str:
+        cleaned = value.strip()
+        if not _WG_KEY_RE.fullmatch(cleaned):
+            raise RuntimeError(f"awg вернул некорректное значение ({label})")
+        return cleaned
+
     async def issue(self, owner_label: str, owner_id: str) -> IssuedKey:
-        lock_key = f"{self.ssh_host or 'local'}|{self.endpoint_host}:{self.endpoint_port}"
-        async with _issue_lock(lock_key):
-            await self.resolve_container()
+        async with self._lock():
+            await self._resolve_container_unlocked()
+            where = f"ssh {self.ssh_user}@{self.ssh_host}" if self.uses_ssh() else "local docker"
+            log.info(
+                "issue server=%s endpoint=%s via=%s container=%s",
+                self.server_id,
+                f"{self.endpoint_host}:{self.endpoint_port}",
+                where,
+                self.container,
+            )
             conf = await self._read(CONF_PATH)
-            server_pub = await self._read(SERVER_PUB_PATH)
+            server_pub = self._require_wg_key(await self._read(SERVER_PUB_PATH), "server public key")
             clients_raw = await self._read(CLIENTS_PATH)
             params = self._parse_server_params(conf)
             table = self._load_clients(clients_raw)
 
-            private_key = (await self._exec("awg", "genkey")).strip()
-            public_key = (
-                await self._exec("awg", "pubkey", input_text=private_key + "\n")
-            ).strip()
-            # Fresh PSK per peer so keys stay independent even for the same person.
-            psk = (await self._exec("awg", "genpsk")).strip()
+            private_key = self._require_wg_key(await self._exec("awg", "genkey"), "private key")
+            public_key = self._require_wg_key(
+                await self._exec("awg", "pubkey", input_text=private_key + "\n"),
+                "public key",
+            )
+            psk = self._require_wg_key(await self._exec("awg", "genpsk"), "psk")
             address = self._next_ip(self._used_ips(conf))
+            if not re.fullmatch(r"10\.8\.1\.(?:[1-9]|[1-9]\d|1\d{2}|2[0-4]\d|25[0-4])/32", address):
+                raise RuntimeError(f"Некорректный адрес клиента: {address}")
             slot = self._next_slot_for_owner(table, owner_id)
             client_name = self._unique_client_name(owner_label, owner_id, slot, address)
 
@@ -280,9 +625,10 @@ class AwgManager:
             await self._write(CONF_PATH, new_conf + "\n")
             await self._write(CLIENTS_PATH, new_clients + "\n")
 
-            remote_psk = f"/tmp/psk_{public_key[:8].replace('/', '_')}.key"
-            await self._exec("tee", remote_psk, input_text=psk + "\n")
+            suffix = re.sub(r"[^A-Za-z0-9]", "", public_key)[:12] or "peer"
+            remote_psk = f"/tmp/psk_{suffix}.key"
             try:
+                await self._write(remote_psk, psk + "\n")
                 await self._exec(
                     "awg",
                     "set",
@@ -295,7 +641,10 @@ class AwgManager:
                     address,
                 )
             finally:
-                await self._exec("rm", "-f", remote_psk)
+                try:
+                    await self._exec("rm", "-f", remote_psk)
+                except Exception:
+                    log.warning("temporary psk file was not removed for server %s", self.server_id)
 
             cfg = ClientConfig(
                 private_key=private_key,
