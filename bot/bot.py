@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -20,6 +21,13 @@ from aiogram.types import (
 
 from awg import AwgManager
 from servers import ServersDB, ServerConfig
+
+HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ADD_OPTIONS = {
+    "dns1", "dns2", "mtu", "keepalive", "server_name",
+    "container", "ssh_host", "ssh_user", "ssh_port",
+}
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("amnezia_keybot")
@@ -88,13 +96,67 @@ def admin_keyboard() -> InlineKeyboardMarkup:
 
 
 def allowed(user_id: int | None) -> bool:
-    if not ADMIN_IDS:
-        return True
-    return user_id is not None and user_id in ADMIN_IDS
+    """Любой пользователь Telegram может получать ключи. ADMIN_IDS на это не влияет."""
+    return user_id is not None
 
 
 def is_admin(user_id: int | None) -> bool:
+    """ADMIN_IDS открывает только админ-панель."""
     return user_id is not None and user_id in ADMIN_IDS
+
+
+def local_hosts() -> set[str]:
+    hosts = {"localhost", "127.0.0.1"}
+    endpoint = os.getenv("SERVER_ENDPOINT", "")
+    if endpoint.count(":") == 1:
+        hosts.add(endpoint.split(":", 1)[0])
+    for item in os.getenv("LOCAL_HOSTS", "").split(","):
+        item = item.strip()
+        if item:
+            hosts.add(item)
+    return hosts
+
+
+def repair_remote_servers() -> None:
+    """Old rows stored a fake local container. Point them at SSH instead."""
+    local = local_hosts()
+    for srv in db.list_all_servers():
+        updates: dict[str, object] = {}
+        host = ""
+        if srv.endpoint.count(":") == 1:
+            host = srv.endpoint.split(":", 1)[0]
+        if host and host not in local and not (srv.ssh_host or "").strip():
+            updates["ssh_host"] = host
+            updates["ssh_user"] = srv.ssh_user or "root"
+            updates["ssh_port"] = int(srv.ssh_port or 22)
+        if srv.container == f"amnezia-{srv.name.lower()}":
+            updates["container"] = "amnezia-awg2"
+        if updates:
+            db.update_server(srv.id, **updates)
+            logger.info("Repaired server %s: %s", srv.name, ",".join(updates))
+
+
+def remember_container(server_config: ServerConfig, manager: AwgManager) -> None:
+    if manager.container and manager.container != server_config.container:
+        db.update_server(server_config.id, container=manager.container)
+        server_config.container = manager.container
+
+
+def parse_add_options(tokens: list[str]) -> dict[str, str]:
+    opts: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith("--"):
+            raise ValueError(f"Неизвестный аргумент: {token}")
+        key = token[2:].replace("-", "_")
+        if key not in ADD_OPTIONS:
+            raise ValueError(f"Неизвестная опция: {token}")
+        if index + 1 >= len(tokens):
+            raise ValueError(f"Для {token} нужно значение")
+        opts[key] = tokens[index + 1]
+        index += 2
+    return opts
 
 
 def owner_parts(message_from) -> tuple[str, str]:
@@ -132,14 +194,16 @@ def mode_from_text(text: str | None) -> str | None:
 
 async def send_issued(message: Message, mode: str, server_config: ServerConfig, user) -> None:
     status = await message.answer(f"Создаю новый ключ AmneziaWG на {server_config.name}…")
+    manager = AwgManager(server_config)
     try:
         label, owner_id = owner_parts(user)
-        manager = AwgManager(server_config)
         issued = await manager.issue(label, owner_id)
     except Exception as e:
         logger.exception("Failed to issue key")
-        await status.edit_text(f"Не удалось создать ключ: {str(e)}\n\nСмотри логи бота.")
+        remember_container(server_config, manager)
+        await status.edit_text(f"Не удалось создать ключ:\n{e}")
         return
+    remember_container(server_config, manager)
 
     caption = (
         f"Готово: <b>{issued.name}</b>\n"
@@ -341,9 +405,10 @@ async def admin_add_server_start(callback: CallbackQuery) -> None:
         "Для добавления сервера отправь команду в формате:\n\n"
         "<code>/add_server name host:port</code>\n\n"
         "Например:\n"
-        "<code>/add_server US 189.12.54.24:33432</code>\n\n"
-        "Дополнительно можно указать DNS и другие параметры опциями:\n"
-        "<code>/add_server name host:port --dns1 8.8.8.8 --dns2 8.8.4.4</code>",
+        "<code>/add_server ES 132.243.66.37:33432</code>\n\n"
+        "Если адрес не этой машины, бот зайдёт туда по SSH и сам найдёт контейнер AmneziaWG. "
+        "Ключ бота должен лежать в authorized_keys на том сервере.\n"
+        "Опции: <code>--dns1 8.8.8.8 --container amnezia-awg2 --ssh-user root</code>",
         parse_mode="HTML",
     )
 
@@ -387,9 +452,17 @@ async def admin_list_servers(callback: CallbackQuery) -> None:
         lines = ["📋 Серверы:\n"]
         for srv in servers:
             status = "✅" if srv.is_active else "⛔"
-            lines.append(f"{status} <b>ID {srv.id}: {srv.name}</b>\n"
-                        f"   Контейнер: {srv.container}\n"
-                        f"   Endpoint: {srv.endpoint}")
+            where = (
+                f"{srv.ssh_user}@{srv.ssh_host}:{srv.ssh_port}"
+                if (srv.ssh_host or "").strip()
+                else "локальный Docker"
+            )
+            lines.append(
+                f"{status} <b>ID {srv.id}: {srv.name}</b>\n"
+                f"   Контейнер: {srv.container}\n"
+                f"   Endpoint: {srv.endpoint}\n"
+                f"   Доступ: {where}"
+            )
         text = "\n".join(lines)
 
     await callback.message.edit_text(
@@ -468,56 +541,95 @@ async def cmd_add_server(message: Message) -> None:
         await message.answer("Доступ только для администраторов.")
         return
 
-    args = message.text.split()
+    args = (message.text or "").split()
     if len(args) < 3:
         await message.answer(
             "Формат: <code>/add_server name host:port</code>\n\n"
-            "Пример: <code>/add_server US 189.12.54.24:33432</code>",
+            "Пример: <code>/add_server ES 132.243.66.37:33432</code>",
             parse_mode="HTML",
         )
         return
 
     name = args[1]
     endpoint = args[2]
+    if endpoint.count(":") != 1:
+        await message.answer("Endpoint должен быть в виде host:port, например 132.243.66.37:33432")
+        return
+    host, port_s = endpoint.split(":", 1)
+    if not HOST_RE.fullmatch(host) or not port_s.isdigit() or not 1 <= int(port_s) <= 65535:
+        await message.answer("Некорректный host:port.")
+        return
+    try:
+        opts = parse_add_options(args[3:])
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
 
-    # Parse optional parameters
-    kwargs = {
-        'dns1': '1.1.1.1',
-        'dns2': '1.0.0.1',
-        'mtu': '1280',
-        'keepalive': '25',
-        'server_name': 'AmneziaWG',
-    }
+    ssh_host = opts.get("ssh_host", "")
+    if ssh_host in {"local", "localhost", "-"}:
+        ssh_host = ""
+    elif not ssh_host and host not in local_hosts():
+        ssh_host = host
+    if ssh_host and not HOST_RE.fullmatch(ssh_host):
+        await message.answer("Некорректный SSH-адрес.")
+        return
+    ssh_user = opts.get("ssh_user", "root")
+    if not HOST_RE.fullmatch(ssh_user):
+        await message.answer("Некорректный SSH-пользователь.")
+        return
+    ssh_port_s = opts.get("ssh_port", "22")
+    if not ssh_port_s.isdigit() or not 1 <= int(ssh_port_s) <= 65535:
+        await message.answer("Некорректный SSH-порт.")
+        return
+    container = opts.get("container", "")
+    if container and not CONTAINER_RE.fullmatch(container):
+        await message.answer("Некорректное имя контейнера.")
+        return
 
-    # Parse --key value pairs
-    i = 3
-    while i < len(args):
-        if args[i].startswith('--'):
-            key = args[i][2:]  # Remove --
-            if i + 1 < len(args) and not args[i + 1].startswith('--'):
-                kwargs[key] = args[i + 1]
-                i += 2
-            else:
-                i += 1
-        else:
-            i += 1
-
-    # Extract container name (default from endpoint IP or use name)
-    container = f"amnezia-{name.lower()}"
+    probe = ServerConfig(
+        id=0,
+        name=name,
+        container=container,
+        endpoint=endpoint,
+        dns1=opts.get("dns1", "1.1.1.1"),
+        dns2=opts.get("dns2", "1.0.0.1"),
+        mtu=opts.get("mtu", "1280"),
+        keepalive=opts.get("keepalive", "25"),
+        server_name=opts.get("server_name", "AmneziaWG"),
+        ssh_host=ssh_host,
+        ssh_user=ssh_user,
+        ssh_port=int(ssh_port_s),
+    )
+    manager = AwgManager(probe)
+    try:
+        container = await manager.resolve_container()
+    except Exception as exc:
+        logger.exception("Failed to reach server %s", name)
+        await message.answer(f"Сервер не добавлен:\n{exc}")
+        return
 
     server = db.add_server(
         name=name,
         container=container,
         endpoint=endpoint,
-        **kwargs
+        dns1=probe.dns1,
+        dns2=probe.dns2,
+        mtu=probe.mtu,
+        keepalive=probe.keepalive,
+        server_name=probe.server_name,
+        ssh_host=ssh_host,
+        ssh_user=ssh_user,
+        ssh_port=int(ssh_port_s),
     )
 
     if server:
+        access = f"{ssh_user}@{ssh_host}:{ssh_port_s}" if ssh_host else "локальный Docker"
         await message.answer(
             f"✅ Сервер <b>{name}</b> добавлен!\n\n"
             f"ID: {server.id}\n"
             f"Контейнер: {server.container}\n"
-            f"Endpoint: {server.endpoint}",
+            f"Endpoint: {server.endpoint}\n"
+            f"Доступ: {access}",
             parse_mode="HTML",
         )
     else:
@@ -531,6 +643,7 @@ async def main() -> None:
     bot = Bot(BOT_TOKEN)
     me = await bot.get_me()
     logger.info("Starting @%s", me.username)
+    repair_remote_servers()
 
     # Initialize with default server if none exist
     servers = db.list_active_servers()

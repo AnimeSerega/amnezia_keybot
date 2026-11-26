@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import re
-import tempfile
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +19,32 @@ CONF_PATH = f"{AWG_DIR}/awg0.conf"
 CLIENTS_PATH = f"{AWG_DIR}/clientsTable"
 SERVER_PUB_PATH = f"{AWG_DIR}/wireguard_server_public_key.key"
 PSK_PATH = f"{AWG_DIR}/wireguard_psk.key"
+PREFERRED_CONTAINERS = ("amnezia-awg2", "amnezia-awg", "amnezia-wireguard")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ISSUE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def pick_awg_container(names: list[str], preferred: str = "") -> str:
+    """Choose the real AmneziaWG container. A country label is not a container name."""
+    cleaned = [name.strip() for name in names if name.strip()]
+    if preferred and preferred in cleaned:
+        return preferred
+    for name in PREFERRED_CONTAINERS:
+        if name in cleaned:
+            return name
+    awg = [name for name in cleaned if "awg" in name.lower()]
+    if len(awg) == 1:
+        return awg[0]
+    shown = ", ".join(cleaned) if cleaned else "ничего не запущено"
+    raise RuntimeError(f"Не нашёл контейнер AmneziaWG. Сейчас запущено: {shown}")
+
+
+def _issue_lock(key: str) -> asyncio.Lock:
+    lock = _ISSUE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ISSUE_LOCKS[key] = lock
+    return lock
 
 
 @dataclass
@@ -44,6 +70,9 @@ class AwgManager:
             self.mtu = server_config.mtu
             self.keepalive = server_config.keepalive
             self.server_name = server_config.server_name
+            self.ssh_host = (server_config.ssh_host or "").strip()
+            self.ssh_user = (server_config.ssh_user or "root").strip() or "root"
+            self.ssh_port = int(server_config.ssh_port or 22)
         else:
             # Fallback to env vars for backward compatibility
             self.container = os.getenv("AWG_CONTAINER", "amnezia-awg2")
@@ -56,24 +85,93 @@ class AwgManager:
             self.mtu = os.getenv("MTU", "1280")
             self.keepalive = os.getenv("KEEPALIVE", "25")
             self.server_name = os.getenv("SERVER_NAME", "AmneziaWG")
-        self._lock = asyncio.Lock()
+            self.ssh_host = ""
+            self.ssh_user = "root"
+            self.ssh_port = 22
+        self.ssh_key = os.getenv("SSH_IDENTITY", "/ssh/id_ed25519")
+        self.known_hosts = os.getenv("SSH_KNOWN_HOSTS", "/data/known_hosts")
 
-    async def _docker(self, *args: str, input_text: str | None = None) -> str:
+    @property
+    def remote(self) -> bool:
+        return bool(self.ssh_host)
+
+    def _public_key_line(self) -> str:
+        try:
+            return Path(self.ssh_key + ".pub").read_text().strip()
+        except OSError:
+            return f"(публичный ключ не найден рядом с {self.ssh_key})"
+
+    def _explain(self, text: str, code: int) -> str:
+        text = text.strip()
+        if self.remote and ("Permission denied" in text or "publickey" in text):
+            return (
+                f"Нет SSH-доступа к {self.ssh_user}@{self.ssh_host}:{self.ssh_port}.\n"
+                "На этом сервере добавь ключ бота в /root/.ssh/authorized_keys:\n"
+                f"{self._public_key_line()}"
+            )
+        if any(
+            part in text
+            for part in (
+                "Connection refused",
+                "timed out",
+                "No route",
+                "Could not resolve",
+                "Network is unreachable",
+            )
+        ):
+            target = f"{self.ssh_host}:{self.ssh_port}" if self.remote else "локальный Docker"
+            return f"Сервер {target} недоступен: {text}"
+        if "No such container" in text:
+            return text
+        return f"Команда не выполнилась ({code}): {text}"
+
+    async def _run(self, argv: list[str], input_text: str | None = None) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            *args,
-            stdin=asyncio.subprocess.PIPE if input_text is not None else None,
+            *argv,
+            stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdin_bytes = input_text.encode() if input_text is not None else None
         stdout, stderr = await proc.communicate(stdin_bytes)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"docker {' '.join(args)} failed ({proc.returncode}): "
-                f"{stderr.decode().strip() or stdout.decode().strip()}"
-            )
-        return stdout.decode()
+        return proc.returncode or 0, stdout.decode(), stderr.decode()
+
+    async def _docker(self, *args: str, input_text: str | None = None) -> str:
+        if self.remote:
+            if not _HOST_RE.fullmatch(self.ssh_host) or not _HOST_RE.fullmatch(self.ssh_user):
+                raise RuntimeError("Некорректный SSH-адрес сервера.")
+            if not 1 <= self.ssh_port <= 65535:
+                raise RuntimeError("Некорректный SSH-порт.")
+            if not os.path.isfile(self.ssh_key):
+                raise RuntimeError(
+                    f"Нет SSH-ключа бота ({self.ssh_key}). "
+                    "Ключ должен лежать на хосте и монтироваться в контейнер."
+                )
+            argv = [
+                "ssh",
+                "-i", self.ssh_key,
+                "-o", "BatchMode=yes",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=12",
+                "-o", f"UserKnownHostsFile={self.known_hosts}",
+                "-p", str(self.ssh_port),
+                f"{self.ssh_user}@{self.ssh_host}",
+                "docker " + shlex.join(args),
+            ]
+        else:
+            argv = ["docker", *args]
+        code, stdout, stderr = await self._run(argv, input_text)
+        if code != 0:
+            raise RuntimeError(self._explain(stderr or stdout, code))
+        return stdout
+
+    async def resolve_container(self) -> str:
+        """Find the running AmneziaWG container on this server and remember its name."""
+        listing = await self._docker("ps", "--format", "{{.Names}}")
+        names = [line.strip() for line in listing.splitlines() if line.strip()]
+        self.container = pick_awg_container(names, self.container)
+        return self.container
 
     async def _exec(self, *cmd: str, input_text: str | None = None) -> str:
         return await self._docker("exec", "-i", self.container, *cmd, input_text=input_text)
@@ -157,7 +255,9 @@ class AwgManager:
         return json.dumps(table, ensure_ascii=False, indent=4)
 
     async def issue(self, owner_label: str, owner_id: str) -> IssuedKey:
-        async with self._lock:
+        lock_key = f"{self.ssh_host or 'local'}|{self.endpoint_host}:{self.endpoint_port}"
+        async with _issue_lock(lock_key):
+            await self.resolve_container()
             conf = await self._read(CONF_PATH)
             server_pub = await self._read(SERVER_PUB_PATH)
             clients_raw = await self._read(CLIENTS_PATH)
@@ -180,12 +280,9 @@ class AwgManager:
             await self._write(CONF_PATH, new_conf + "\n")
             await self._write(CLIENTS_PATH, new_clients + "\n")
 
-            with tempfile.NamedTemporaryFile("w", delete=False) as tmp:
-                tmp.write(psk + "\n")
-                tmp_path = tmp.name
+            remote_psk = f"/tmp/psk_{public_key[:8].replace('/', '_')}.key"
+            await self._exec("tee", remote_psk, input_text=psk + "\n")
             try:
-                remote_psk = f"/tmp/psk_{public_key[:8].replace('/', '_')}.key"
-                await self._docker("cp", tmp_path, f"{self.container}:{remote_psk}")
                 await self._exec(
                     "awg",
                     "set",
@@ -197,9 +294,8 @@ class AwgManager:
                     "allowed-ips",
                     address,
                 )
-                await self._exec("rm", "-f", remote_psk)
             finally:
-                Path(tmp_path).unlink(missing_ok=True)
+                await self._exec("rm", "-f", remote_psk)
 
             cfg = ClientConfig(
                 private_key=private_key,

@@ -20,6 +20,10 @@ class ServerConfig:
     keepalive: str = "25"
     server_name: str = "AmneziaWG"
     is_active: bool = True
+    created_at: str | None = None
+    ssh_host: str = ""
+    ssh_user: str = "root"
+    ssh_port: int = 22
 
 
 class ServersDB:
@@ -48,20 +52,35 @@ class ServersDB:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(servers)")}
+            alters = {
+                "ssh_host": "TEXT NOT NULL DEFAULT ''",
+                "ssh_user": "TEXT NOT NULL DEFAULT 'root'",
+                "ssh_port": "INTEGER NOT NULL DEFAULT 22",
+            }
+            for column, ddl in alters.items():
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE servers ADD COLUMN {column} {ddl}")
             conn.commit()
 
     def add_server(self, name: str, container: str, endpoint: str,
                    dns1: str = "1.1.1.1", dns2: str = "1.0.0.1",
                    mtu: str = "1280", keepalive: str = "25",
-                   server_name: str = "AmneziaWG") -> Optional[ServerConfig]:
+                   server_name: str = "AmneziaWG",
+                   ssh_host: str = "", ssh_user: str = "root",
+                   ssh_port: int = 22) -> Optional[ServerConfig]:
         """Add a new server configuration."""
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.execute("""
                     INSERT INTO servers
-                    (name, container, endpoint, dns1, dns2, mtu, keepalive, server_name)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (name, container, endpoint, dns1, dns2, mtu, keepalive, server_name))
+                    (name, container, endpoint, dns1, dns2, mtu, keepalive, server_name,
+                     ssh_host, ssh_user, ssh_port)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    name, container, endpoint, dns1, dns2, mtu, keepalive, server_name,
+                    ssh_host, ssh_user, ssh_port,
+                ))
                 conn.commit()
                 return self.get_server(cursor.lastrowid)
         except sqlite3.IntegrityError:
@@ -118,7 +137,8 @@ class ServersDB:
         # Only allow specific fields to be updated
         allowed_fields = {
             'name', 'container', 'endpoint', 'dns1', 'dns2',
-            'mtu', 'keepalive', 'server_name'
+            'mtu', 'keepalive', 'server_name',
+            'ssh_host', 'ssh_user', 'ssh_port',
         }
         updates = {k: v for k, v in kwargs.items() if k in allowed_fields}
 
