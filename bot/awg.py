@@ -129,6 +129,21 @@ def valid_remote_path(value: str) -> bool:
     return bool(_PATH_RE.fullmatch(value))
 
 
+def endpoint_port_for_client(configured_port: int, server_params: dict[str, str]) -> int:
+    """UDP port an Amnezia client must dial.
+
+    Amnezia stores that port as ListenPort and publishes the same port on the
+    host. The endpoint saved in the bot can keep a stale port from another
+    server, so the live ListenPort wins.
+    """
+    raw = (server_params.get("ListenPort") or "").strip()
+    if raw.isdigit():
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    return configured_port
+
+
 def parse_endpoint(endpoint: str) -> tuple[str, int]:
     raw = (endpoint or "").strip()
     if raw.startswith("["):
@@ -584,6 +599,20 @@ class AwgManager:
         )
         return json.dumps(table, ensure_ascii=False, indent=4)
 
+    def _apply_listen_port(self, params: dict[str, str]) -> None:
+        port = endpoint_port_for_client(self.endpoint_port, params)
+        if port == self.endpoint_port:
+            return
+        log.warning(
+            "server %s stored endpoint port %s but awg0.conf ListenPort is %s; using ListenPort",
+            self.server_id,
+            self.endpoint_port,
+            port,
+        )
+        self.endpoint_port = port
+        if self.db is not None and self.server_id:
+            self.db.update_server(self.server_id, endpoint=f"{self.endpoint_host}:{port}")
+
     def _require_wg_key(self, value: str, label: str) -> str:
         cleaned = value.strip()
         if not _WG_KEY_RE.fullmatch(cleaned):
@@ -593,6 +622,9 @@ class AwgManager:
     async def issue(self, owner_label: str, owner_id: str) -> IssuedKey:
         async with self._lock():
             await self._resolve_container_unlocked()
+            conf = await self._read(CONF_PATH)
+            params = self._parse_server_params(conf)
+            self._apply_listen_port(params)
             where = f"ssh {self.ssh_user}@{self.ssh_host}" if self.uses_ssh() else "local docker"
             log.info(
                 "issue server=%s endpoint=%s via=%s container=%s",
@@ -601,10 +633,8 @@ class AwgManager:
                 where,
                 self.container,
             )
-            conf = await self._read(CONF_PATH)
             server_pub = self._require_wg_key(await self._read(SERVER_PUB_PATH), "server public key")
             clients_raw = await self._read(CLIENTS_PATH)
-            params = self._parse_server_params(conf)
             table = self._load_clients(clients_raw)
 
             private_key = self._require_wg_key(await self._exec("awg", "genkey"), "private key")

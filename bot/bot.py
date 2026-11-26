@@ -305,6 +305,7 @@ async def send_issued(message: Message, mode: str, server_config: ServerConfig, 
     caption = (
         f"Готово: <b>{html.escape(issued.name)}</b>\n"
         f"Сервер: <b>{html.escape(server_config.name)}</b>\n"
+        f"Endpoint: <code>{html.escape(manager.endpoint_host)}:{manager.endpoint_port}</code>\n"
         f"IP: <code>{html.escape(issued.address)}</code>\n"
         f"Peer: <code>{html.escape(issued.public_key[:20])}…</code>\n"
         f"Файл: <code>{html.escape(issued.conf_filename)}</code>"
