@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from vpnuri import ClientConfig, build_conf, encode_vpn_uri
+from servers import ServerConfig
 
 AWG_DIR = "/opt/amnezia/awg"
 CONF_PATH = f"{AWG_DIR}/awg0.conf"
@@ -31,17 +32,30 @@ class IssuedKey:
 
 
 class AwgManager:
-    def __init__(self) -> None:
-        self.container = os.getenv("AWG_CONTAINER", "amnezia-awg2")
-        endpoint = os.getenv("SERVER_ENDPOINT", "83.98.165.13:33432")
-        host, port_s = endpoint.rsplit(":", 1)
-        self.endpoint_host = host
-        self.endpoint_port = int(port_s)
-        self.dns1 = os.getenv("DNS1", "1.1.1.1")
-        self.dns2 = os.getenv("DNS2", "1.0.0.1")
-        self.mtu = os.getenv("MTU", "1280")
-        self.keepalive = os.getenv("KEEPALIVE", "25")
-        self.server_name = os.getenv("SERVER_NAME", "AmneziaWG")
+    def __init__(self, server_config: ServerConfig | None = None) -> None:
+        """Initialize with optional server config. If not provided, uses env vars."""
+        if server_config:
+            self.container = server_config.container
+            host, port_s = server_config.endpoint.rsplit(":", 1)
+            self.endpoint_host = host
+            self.endpoint_port = int(port_s)
+            self.dns1 = server_config.dns1
+            self.dns2 = server_config.dns2
+            self.mtu = server_config.mtu
+            self.keepalive = server_config.keepalive
+            self.server_name = server_config.server_name
+        else:
+            # Fallback to env vars for backward compatibility
+            self.container = os.getenv("AWG_CONTAINER", "amnezia-awg2")
+            endpoint = os.getenv("SERVER_ENDPOINT", "83.98.165.13:33432")
+            host, port_s = endpoint.rsplit(":", 1)
+            self.endpoint_host = host
+            self.endpoint_port = int(port_s)
+            self.dns1 = os.getenv("DNS1", "1.1.1.1")
+            self.dns2 = os.getenv("DNS2", "1.0.0.1")
+            self.mtu = os.getenv("MTU", "1280")
+            self.keepalive = os.getenv("KEEPALIVE", "25")
+            self.server_name = os.getenv("SERVER_NAME", "AmneziaWG")
         self._lock = asyncio.Lock()
 
     async def _docker(self, *args: str, input_text: str | None = None) -> str:
